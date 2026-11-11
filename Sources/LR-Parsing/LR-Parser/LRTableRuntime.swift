@@ -25,8 +25,17 @@ public struct LRRuntimeTable: Sendable {
     public let terminals: [String]
     public let productions: [Production]
     public let cells: [Cell]
-    public init(terminals: [String], productions: [Production], cells: [Cell]) {
+    /// Stable generated-state identities permit checkpoint relocation when a
+    /// grammar edit leaves the LR item set behind a stack entry unchanged.
+    public let stateIdentities: [Int: String]
+    public let grammarFingerprint: String?
+    public init(
+        terminals: [String], productions: [Production], cells: [Cell],
+        stateIdentities: [Int: String] = [:], grammarFingerprint: String? = nil
+    ) {
         self.terminals = terminals; self.productions = productions; self.cells = cells
+        self.stateIdentities = stateIdentities
+        self.grammarFingerprint = grammarFingerprint
     }
 }
 

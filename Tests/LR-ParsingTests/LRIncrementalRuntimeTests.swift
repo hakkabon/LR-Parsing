@@ -142,6 +142,40 @@ final class LRIncrementalRuntimeTests: XCTestCase {
         XCTAssertEqual(result.evidence.fallback, .incompatibleArtifact)
     }
 
+    func testGrammarChangeRelocatesStableLRStateCheckpoints() {
+        let old = Grammar(
+            productions: [
+                .init(goal: "S", rule: [.terminal("a"), .terminal("b")]),
+                .init(goal: "U", rule: [.terminal("u")]),
+            ], start: "S", lexicalTokens: [:])
+        let changed = Grammar(
+            productions: old.productions + [
+                .init(goal: "U", rule: [.terminal("v")]),
+            ], start: "S", lexicalTokens: [:])
+        let delta = old.changeSet(to: changed)
+        let runtime = LRIncrementalRuntime()
+        _ = runtime.parse(
+            ["a", "b"],
+            table: LRParser(grammar: old, algorithm: .slr)
+                .incrementalRuntimeTable())
+
+        let result = runtime.parse(
+            ["a", "b"],
+            table: LRParser(grammar: changed, algorithm: .slr)
+                .incrementalRuntimeTable(),
+            grammarChange: delta)
+
+        XCTAssertGreaterThan(result.resumedAtToken, 0)
+        XCTAssertEqual(result.evidence.strategy, .incremental)
+        XCTAssertEqual(result.grammarTransition?.engineID, "lr")
+        XCTAssertTrue(result.grammarTransition?.appliedIncrementally == true)
+        XCTAssertEqual(
+            result.evidence.measurements.first {
+                $0.dimension == .grammarProductions
+            }?.strategy,
+            "stable-lr-state-correspondence")
+    }
+
     func testSharedDifferentialCampaignMatchesCleanLRExecution() throws {
         let table = alternativeSuffixTable
         let report = try DifferentialValidation.run(

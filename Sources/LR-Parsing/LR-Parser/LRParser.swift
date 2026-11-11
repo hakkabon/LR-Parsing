@@ -36,10 +36,12 @@ public class LRParser: DeterministicParser {
     }
 
     private let automaton: LRAutomaton
+    let incrementalGrammarFingerprint: String
     let symbols = ["|", "\\", "^", ":", ",", "$", ".", "\"", "¶", ">", "#", "+", "-", "{","[", "<", "(",
                    "'", "}", "]", ":]", ")", ";", "/", "*", "?", "??", ":=", "="]
 
     public init(grammar: Grammar, algorithm: Algorithm, precedence: LRPrecedenceSpecification? = nil, resolutionPolicy: (any LRConflictResolutionPolicy)? = nil) {
+        self.incrementalGrammarFingerprint = grammar.incrementalSemanticFingerprint
         self.automaton = LRTableGenerator(
             grammar: grammar,
             algorithm: algorithm,

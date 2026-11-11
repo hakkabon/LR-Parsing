@@ -11,6 +11,7 @@ public struct LRIncrementalRuntimeResult: Sendable {
     public let reusedNodeCount: Int
     public let artifactIdentity: IncrementalArtifactIdentity
     public let evidence: IncrementalExecutionEvidence
+    public let grammarTransition: GrammarEngineTransition?
 
     public init(
         result: LRRuntimeResult,
@@ -19,7 +20,8 @@ public struct LRIncrementalRuntimeResult: Sendable {
         reusedStateCount: Int = 0,
         reusedNodeCount: Int = 0,
         artifactIdentity: IncrementalArtifactIdentity,
-        evidence: IncrementalExecutionEvidence
+        evidence: IncrementalExecutionEvidence,
+        grammarTransition: GrammarEngineTransition? = nil
     ) {
         self.result = result
         self.resumedAtToken = resumedAtToken
@@ -28,6 +30,7 @@ public struct LRIncrementalRuntimeResult: Sendable {
         self.reusedNodeCount = reusedNodeCount
         self.artifactIdentity = artifactIdentity
         self.evidence = evidence
+        self.grammarTransition = grammarTransition
     }
 
     /// Compatibility initializer for clients that constructed the Phase 6
@@ -107,7 +110,10 @@ public extension LRParser {
                 actions: values.sorted { actionKey($0) < actionKey($1) })
         }.sorted { ($0.state, $0.symbol) < ($1.state, $1.symbol) }
         return LRRuntimeTable(
-            terminals: terminals.sorted(), productions: productions, cells: cells)
+            terminals: terminals.sorted(), productions: productions, cells: cells,
+            stateIdentities: Dictionary(uniqueKeysWithValues:
+                automaton.states.map { ($0.id, $0.identity.rawValue) }),
+            grammarFingerprint: incrementalGrammarFingerprint)
     }
 }
 
@@ -139,7 +145,10 @@ extension LRRuntimeTable {
         let cellPart = cells.map {
             "\($0.state):" + frame($0.symbol) + $0.actions.map(action).map(frame).joined()
         }.joined(separator: "|")
-        return "lr-runtime-table-v1;T\(frame(terminalPart));P\(frame(productionPart));C\(frame(cellPart))"
+        let states = stateIdentities.sorted { $0.key < $1.key }.map {
+            "\($0.key):\(frame($0.value))"
+        }.joined(separator: "|")
+        return "lr-runtime-table-v2;G\(frame(grammarFingerprint ?? "unbound"));T\(frame(terminalPart));P\(frame(productionPart));C\(frame(cellPart));S\(frame(states))"
     }
 }
 
@@ -167,15 +176,18 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
     public func parse(
         _ tokens: [String],
         table: LRRuntimeTable,
+        grammarChange: GrammarChangeSet? = nil,
         forcing forcedChoice: (state: Int, symbol: String, action: LRRuntimeTable.Action)? = nil,
         stepLimit: Int = 1_000,
         recovery: LRRuntimeRecovery = .disabled
     ) -> LRIncrementalRuntimeResult {
         let tableIdentity = TableIdentity(table)
         let artifactIdentity = table.incrementalArtifactIdentity
+        let sourceArtifact = previousTable?.artifactIdentity
         var decision = reuseDecision(
             tableIdentity: tableIdentity,
-            forcedChoice: forcedChoice)
+            forcedChoice: forcedChoice,
+            grammarChange: grammarChange)
         let knownTerminals = Set(table.terminals.filter { $0 != "$" })
         if decision.result != nil,
            recovery.maximumDiagnostics == 0,
@@ -189,11 +201,19 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
             ? 0
             : zip(previousTokens, tokens).prefix { $0 == $1 }.count
         let candidate = reusableResult?.checkpoints
-            .filter { $0.tokenIndex <= commonPrefix && $0.steps < stepLimit }
+            .filter {
+                $0.tokenIndex <= commonPrefix && $0.steps < stepLimit
+                    && decision.canRelocate(states: $0.states)
+            }
             .max { $0.tokenIndex < $1.tokenIndex }
 
         // Checkpoint zero represents a clean parse, not useful state reuse.
-        let checkpoint = candidate.flatMap { $0.tokenIndex > 0 ? $0 : nil }
+        let checkpoint: LRRuntimeCheckpoint?
+        if let candidate, candidate.tokenIndex > 0 {
+            checkpoint = decision.relocated(candidate)
+        } else {
+            checkpoint = nil
+        }
         let prefixFrames: [LRRuntimeFrame]
         if let checkpoint, let reusableResult {
             let newInput = tokens + ["$"]
@@ -205,7 +225,7 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
                     remainingInput: consumed <= newInput.count
                         ? Array(newInput.dropFirst(consumed)) : [],
                     action: frame.action,
-                    state: frame.state,
+                    state: decision.relocated(state: frame.state),
                     symbol: frame.symbol,
                     productionIdentity: frame.productionIdentity)
             }
@@ -236,11 +256,48 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
         } else {
             result = parsed
         }
-        let evidence = executionEvidence(
+        var evidence = executionEvidence(
             decision: decision,
             checkpoint: checkpoint,
             prefixFrames: prefixFrames,
             result: result)
+
+        let requestedGrammarMeasurement = grammarChange.map { change in
+            ReuseMeasurement(
+                dimension: .grammarProductions,
+                reused: change.retainedProductionIDs.count,
+                rebuilt: change.addedProductionIDs.count,
+                removed: change.removedProductionIDs.count,
+                strategy: decision.isGrammarIncremental
+                    ? "stable-lr-state-correspondence"
+                    : "grammar-transition-restart")
+        }
+        if sourceArtifact?.fingerprint != artifactIdentity.fingerprint,
+           let requestedGrammarMeasurement,
+           !evidence.measurements.contains(where: {
+               $0.dimension == .grammarProductions
+           }) {
+            evidence = .init(
+                strategy: evidence.strategy, fallback: evidence.fallback,
+                measurements: evidence.measurements + [requestedGrammarMeasurement])
+        }
+
+        let grammarTransition: GrammarEngineTransition?
+        if let change = grammarChange, let sourceArtifact,
+           sourceArtifact.fingerprint != artifactIdentity.fingerprint,
+           evidence.measurements.contains(where: {
+               $0.dimension == .grammarProductions
+           }) {
+            grammarTransition = GrammarEngineTransition(
+                engineID: "lr", sourceArtifact: sourceArtifact,
+                targetArtifact: artifactIdentity,
+                appliedIncrementally: decision.isGrammarIncremental
+                    && evidence.strategy == .incremental,
+                requiresRetokenization: change.requiresRetokenization,
+                evidence: evidence)
+        } else {
+            grammarTransition = nil
+        }
 
         previousTokens = tokens
         previousResult = result
@@ -253,18 +310,17 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
             reusedStateCount: checkpoint?.states.count ?? 0,
             reusedNodeCount: checkpoint?.nodes.count ?? 0,
             artifactIdentity: artifactIdentity,
-            evidence: evidence
+            evidence: evidence,
+            grammarTransition: grammarTransition
         )
     }
 
     private func reuseDecision(
         tableIdentity: TableIdentity,
-        forcedChoice: (state: Int, symbol: String, action: LRRuntimeTable.Action)?
+        forcedChoice: (state: Int, symbol: String, action: LRRuntimeTable.Action)?,
+        grammarChange: GrammarChangeSet?
     ) -> ReuseDecision {
         guard let previousTable, let previousResult else { return .initial }
-        guard previousTable == tableIdentity else {
-            return .unavailable(.incompatibleArtifact)
-        }
         guard forcedChoice == nil else {
             return .unavailable(.init(
                 code: "lr.forcedChoice",
@@ -279,7 +335,33 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
               previousResult.outcome == .accepted else {
             return .unavailable(.invalidPreviousResult)
         }
-        return .candidate(previousResult)
+        if previousTable != tableIdentity {
+            guard let grammarChange,
+                  previousTable.grammarFingerprint == grammarChange.sourceFingerprint,
+                  tableIdentity.grammarFingerprint == grammarChange.targetFingerprint,
+                  !grammarChange.requiresRetokenization else {
+                return .unavailable(.incompatibleArtifact)
+            }
+            let targetByIdentity = Dictionary(uniqueKeysWithValues:
+                tableIdentity.stateIdentities.map { ($0.value, $0.key) })
+            let mapping = Dictionary(uniqueKeysWithValues:
+                previousTable.stateIdentities.compactMap { state, identity in
+                    targetByIdentity[identity].map { (state, $0) }
+                })
+            guard !mapping.isEmpty else {
+                return .unavailable(.incompatibleArtifact)
+            }
+            return .candidate(
+                previousResult, stateMapping: mapping,
+                grammarMeasurement: .init(
+                    dimension: .grammarProductions,
+                    reused: grammarChange.retainedProductionIDs.count,
+                    rebuilt: grammarChange.addedProductionIDs.count,
+                    removed: grammarChange.removedProductionIDs.count,
+                    strategy: "stable-lr-state-correspondence"))
+        }
+        return .candidate(
+            previousResult, stateMapping: nil, grammarMeasurement: nil)
     }
 
     private func executionEvidence(
@@ -292,7 +374,7 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
         let reusedStates = checkpoint?.states.count ?? 0
         let rebuiltStates = max(
             0, (result.checkpoints.last?.states.count ?? 0) - reusedStates)
-        let measurements: [ReuseMeasurement] = [
+        var measurements: [ReuseMeasurement] = [
             .init(
                 dimension: .parserStates,
                 reused: reusedStates,
@@ -304,6 +386,9 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
                 rebuilt: rebuiltFrames,
                 strategy: "prefix-replay")
         ]
+        if let grammarMeasurement = decision.grammarMeasurement {
+            measurements.append(grammarMeasurement)
+        }
         if checkpoint != nil {
             return .init(strategy: .incremental, measurements: measurements)
         }
@@ -325,12 +410,40 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
 
     private enum ReuseDecision {
         case initial
-        case candidate(LRRuntimeResult)
+        case candidate(
+            LRRuntimeResult,
+            stateMapping: [Int: Int]?,
+            grammarMeasurement: ReuseMeasurement?)
         case unavailable(IncrementalFallbackReason)
 
         var result: LRRuntimeResult? {
-            if case .candidate(let result) = self { return result }
+            if case .candidate(let result, _, _) = self { return result }
             return nil
+        }
+
+        var grammarMeasurement: ReuseMeasurement? {
+            if case .candidate(_, _, let measurement) = self { return measurement }
+            return nil
+        }
+
+        var isGrammarIncremental: Bool { grammarMeasurement != nil }
+
+        func canRelocate(states: [Int]) -> Bool {
+            guard case .candidate(_, let mapping?, _) = self else { return true }
+            return states.allSatisfy { mapping[$0] != nil }
+        }
+
+        func relocated(state: Int) -> Int {
+            guard case .candidate(_, let mapping?, _) = self else { return state }
+            return mapping[state] ?? state
+        }
+
+        func relocated(_ checkpoint: LRRuntimeCheckpoint) -> LRRuntimeCheckpoint {
+            .init(
+                tokenIndex: checkpoint.tokenIndex, steps: checkpoint.steps,
+                states: checkpoint.states.map(relocated(state:)),
+                symbols: checkpoint.symbols, nodes: checkpoint.nodes,
+                frameCount: checkpoint.frameCount)
         }
     }
 
@@ -338,10 +451,16 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
         let terminals: [String]
         let productions: [LRRuntimeTable.Production]
         let cells: [LRRuntimeTable.Cell]
+        let stateIdentities: [Int: String]
+        let grammarFingerprint: String?
+        let artifactIdentity: IncrementalArtifactIdentity
         init(_ table: LRRuntimeTable) {
             terminals = table.terminals
             productions = table.productions
             cells = table.cells
+            stateIdentities = table.stateIdentities
+            grammarFingerprint = table.grammarFingerprint
+            artifactIdentity = table.incrementalArtifactIdentity
         }
     }
 }
