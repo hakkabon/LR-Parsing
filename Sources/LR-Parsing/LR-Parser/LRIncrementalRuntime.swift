@@ -227,7 +227,7 @@ public final class LRIncrementalRuntime: @unchecked Sendable {
                     action: frame.action,
                     state: decision.relocated(state: frame.state),
                     symbol: frame.symbol,
-                    productionIdentity: frame.productionIdentity)
+                    productionIdentity: frame.productionIdentity, kind: frame.kind, tokenIndex: frame.tokenIndex)
             }
         } else {
             prefixFrames = []

@@ -513,3 +513,6 @@ targets: [
 ## License
 
 MIT License — see [LICENSE](LICENSE) for details.  
+
+See [native runtime artifacts](Documentation/NativeRuntimeArtifacts.md) for
+source extents, structured frames, replay and execution budgets.
