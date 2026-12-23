@@ -13,6 +13,12 @@ leaving tokenization in the caller or language kit.
 See [Phase 10: Native LR adoption](Documentation/NativeIncrementalParsing.md)
 for checkpoint safety, evidence semantics, and validation boundaries.
 
+`LRRuntimeInspection(result)` projects a completed raw or incremental runtime
+result into immutable display events and recognition statistics. It does not
+execute a parser. Language kits can share its frame classification and checkpoint
+marker while keeping their own token spelling and source/CST mapping. See
+[inspection semantics](Documentation/NativeIncrementalParsing.md#runtime-inspection).
+
 The `lr-conformance` executable accepts shared ecosystem corpus versions 1
 through 5. Version 5 reports the exact ordered insert/delete/skip script in
 original-token coordinates; LR states and trace wording remain outside the

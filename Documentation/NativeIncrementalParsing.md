@@ -53,3 +53,41 @@ compare complete runtime results—tree, trace, outcome, diagnostics, and native
 checkpoints—with the stateful execution. Targeted tests also cover artifact
 replacement, invalid prior results, forced decisions, explicit full replacement,
 and truthful operational evidence.
+
+## Runtime inspection
+
+`LRRuntimeInspection` accepts either an `LRRuntimeResult` or an
+`LRIncrementalRuntimeResult`. It projects their existing data without parsing,
+changing a runtime cache, or reconstructing source text. Keep the full runtime
+outcome alongside this display view: conflict, rejection and budget exhaustion
+remain distinct even though their display actions normalize to `error`.
+
+```swift
+let execution = session.parse(tokens, table: table)
+let inspection = LRRuntimeInspection(execution)
+let rows = inspection.trace
+```
+
+Native frames have display IDs starting at 1. Incremental results with a positive
+resumed token get one leading `reuse` marker with ID 0, checkpoint state (or the
+legacy fallback 0), reused-state depth and the resumed token index. This marker
+is not another parser frame and never increases `configurationCount`.
+
+The recognition statistics preserve the existing runtime inspection convention:
+acceptance comes from the outcome; consumed count is the greatest shifted cursor
+plus one (or zero); configuration count is the native frame count; and
+`maximumFrontierSize` is the maximum LR state-stack depth (or zero). These cursor
+and stack units are not UTF-16 offsets or projected CST-node counts. Recovery
+coordinates remain owned by runtime/source-mapping APIs. Unknown legacy frames
+are displayed as errors, without interpreting their human-readable action text.
+
+`LRRuntimeInspectionEvent` is a shared display value, not a second runtime-frame
+hierarchy. PL/0 keeps its public trace spellings as aliases and retains ownership
+of source/token-name projection and its combined multi-engine artifact.
+
+Release validation passes **11 XCTest tests and 133 Swift Testing tests**.
+Inspection regressions cover every structured frame kind, legacy missing cursor
+and checkpoint data, actual acceptance/rejection/conflict/budget outcomes, and
+cold/resumed trace identity without counting the synthetic marker as parser work.
+The PL/0 adopter passes 249 release tests plus its optimized stdio workflow,
+including public aliases, unchanged evidence units and invalid-source reset.
